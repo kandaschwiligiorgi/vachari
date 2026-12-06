@@ -1,7 +1,9 @@
 /* Vachari – Oberfläche */
 "use strict";
 
-const APP_VERSION = "1.0.2";
+const APP_VERSION = "1.0.3";
+// Ab dieser Version liefert der Google-Wächter das echte aktuelle Gebot (ältere zeigen den Rufpreis)
+const WATCHER_VERSION = "1.0.2";
 const CALC_KEY = "vachari-rechner";
 const INSTALL_OFF_KEY = "vachari-install-hinweis-aus";
 
@@ -217,6 +219,7 @@ function renderUpdateCard() {
     : null;
   return `<section class="card"><h2>🔄 ${tr("Updates")}</h2>
     <p class="small">${tr("Installierte Version: {v}", { v: APP_VERSION })}</p>
+    ${W.data && W.data.version ? `<p class="small">${esc(tr("Wächter bei Google: Version {v}", { v: W.data.version }))}${watcherOutdated() ? ` – <b>${tr("veraltet, bitte „Neue Version“ bereitstellen")}</b>` : ""}</p>` : ""}
     ${info ? `<p class="sync-state ${info[0]}">${info[1]}</p>` : ""}
     ${upd.state === "new"
       ? `<button type="button" class="btn primary block" data-act="update-now">⬇️ ${tr("Jetzt aktualisieren")}</button>`
@@ -249,11 +252,24 @@ function watchStatusHTML() {
   let h = "";
   if (W.err) h += `<p class="sync-state bad">⚠ ${esc(watchErrorText(W.err, W.errDetail))}</p>`;
   if (d.lastError) h += `<p class="sync-state bad">⚠ ${esc(tr("Problem beim letzten Durchlauf: {x}", { x: d.lastError }))}</p>`;
+  if (watcherOutdated()) h += `<p class="sync-state bad">⚠ ${esc(tr("Dein Wächter bei Google ist noch Version {v} und zeigt deshalb den Rufpreis statt des aktuellen Gebots. Bei Google: Bereitstellen → Bereitstellungen verwalten → ✏️ → Version „Neue Version“ → Bereitstellen.", { v: d.version }))}</p>`;
   if (!DB.settings.active) h += `<p class="sync-state">⏸ ${tr("Der Wächter ist ausgeschaltet – es kommen keine E-Mails.")}</p>`;
   else if (W.data && !d.takt) h += `<p class="sync-state bad">⚠ ${tr("Die Automatik läuft noch nicht. Unter ⚙ auf „An Wächter senden“ tippen.")}</p>`;
   else if (W.data) h += `<p class="sync-state good">✓ ${tr("Wächter aktiv – E-Mail {m} vor Auktionsende.", { m: durationText(DB.settings.notifyMin) })}</p>`;
   h += `<p class="small">${d.lastRun ? tr("Zuletzt auf Aurena nachgesehen: {t}", { t: fmtTime(d.lastRun) }) : tr("Noch nicht auf Aurena nachgesehen.")}</p>`;
   return h;
+}
+
+/** true, wenn der Google-Wächter eine ältere Version als WATCHER_VERSION meldet */
+function watcherOutdated() {
+  const v = W.data && W.data.version;
+  if (!v) return false;
+  const a = String(v).split(".").map(n => parseInt(n, 10) || 0);
+  const b = WATCHER_VERSION.split(".").map(n => parseInt(n, 10) || 0);
+  for (let i = 0; i < 3; i++) {
+    if ((a[i] || 0) !== (b[i] || 0)) return (a[i] || 0) < (b[i] || 0);
+  }
+  return false;
 }
 
 function durationText(min) {
@@ -312,7 +328,7 @@ function lotHTML(l) {
     <div class="lot-body">
       <b class="lot-title">${esc(l.titel)}</b>
       <div class="lot-when">⏱ <b>${esc(restText(left))}</b> · ${esc(fmtEnd(l.ende))}</div>
-      <div class="lot-price">${bids > 0 ? tr("Aktuelles Gebot") : tr("Rufpreis")}: <b>${fmtEUR(l.preis, 0)}</b> · ${bids > 0 ? (bids === 1 ? tr("1 Gebot") : tr("{n} Gebote", { n: bids })) : tr("noch keine Gebote")}</div>
+      <div class="lot-price">${bids > 0 ? tr("Aktuelles Gebot") : tr("Rufpreis")}: <b>${fmtEUR(l.preis, 0)}</b> · ${bids > 0 ? (bids === 1 ? tr("1 Gebot (das erste Gebot ist immer der Rufpreis)") : tr("{n} Gebote", { n: bids })) : tr("noch keine Gebote")}</div>
       <div class="small">${tr("Gesamtkosten jetzt: {x}", { x: fmtEUR(d.cost) })}</div>
       ${d.maxBid !== null ? `<div class="lot-deal ${d.verdict}">${tr("Gewinn ca. {g} · Höchstgebot {m}", { g: fmtEUR(d.profit, 0), m: fmtEUR(d.maxBid, 0) })}</div>` : ""}
       <div class="lot-tags"><span class="tag">${esc(l.suchwort)}</span>${l.gemeldet ? `<span class="tag mailed">✉ ${tr("gemeldet")}</span>` : ""}</div>

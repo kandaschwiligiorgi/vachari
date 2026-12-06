@@ -1,6 +1,6 @@
 /* Vachari Service Worker: macht die App offline nutzbar.
  * Bei jedem Update die Versionsnummer unten erhöhen (und APP_VERSION in js/app.js), damit das Handy die neuen Dateien holt. */
-const CACHE = "vachari-v1.0.2";
+const CACHE = "vachari-v1.0.3";
 const FILES = [
   "./", "index.html", "manifest.webmanifest", "css/app.css",
   "js/i18n.js", "js/store.js", "js/watch.js", "js/app.js",
