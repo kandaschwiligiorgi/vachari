@@ -1,7 +1,7 @@
 /* Vachari – Oberfläche */
 "use strict";
 
-const APP_VERSION = "1.0.0";
+const APP_VERSION = "1.0.1";
 const CALC_KEY = "vachari-rechner";
 const INSTALL_OFF_KEY = "vachari-install-hinweis-aus";
 
@@ -14,6 +14,20 @@ const $ = s => document.querySelector(s);
 const esc = s => String(s == null ? "" : s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const AURENA_LOT = "https://www.aurena.at/posten/";
 const httpsUrl = u => /^https:\/\/[^\s"'<>]+$/.test(String(u || ""));
+
+/** Aurena zeigt einen Posten nur mit Namen hinter der Nummer: …/posten/5664029/Schlagbohrmaschine_0Makita */
+function aurenaSlug(t) {
+  const s = String(t || "").replace(/ä/g, "ae").replace(/ö/g, "oe").replace(/ü/g, "ue")
+    .replace(/Ä/g, "Ae").replace(/Ö/g, "Oe").replace(/Ü/g, "Ue").replace(/ß/g, "ss")
+    .replace(/[^A-Za-z0-9]+/g, " ").trim().split(" ").filter(Boolean).slice(0, 8).join("_0");
+  return s || "posten";
+}
+function aurenaLink(lid, title) { return AURENA_LOT + lid + "/" + aurenaSlug(title); }
+/** Ältere Links ohne Namen (…/posten/5664029) reparieren */
+function fixAurenaUrl(u, title) {
+  const m = String(u || "").match(/^https:\/\/www\.aurena\.at\/posten\/(\d+)\/?$/);
+  return m ? aurenaLink(m[1], title) : String(u || "");
+}
 
 let toastTimer = null;
 function toast(msg, kind) {
@@ -276,7 +290,7 @@ function lotHTML(l) {
       <div class="lot-tags"><span class="tag">${esc(l.suchwort)}</span>${l.gemeldet ? `<span class="tag mailed">✉ ${tr("gemeldet")}</span>` : ""}</div>
       <div class="lot-btns">
         <button type="button" class="btn" data-act="lot-check" data-lid="${lid}">🧮 ${tr("Prüfen")}</button>
-        <a class="btn" href="${AURENA_LOT + lid}" target="_blank" rel="noopener">Aurena ↗</a>
+        <a class="btn" href="${esc(aurenaLink(lid, l.titel))}" target="_blank" rel="noopener">Aurena ↗</a>
       </div>
     </div>
   </li>`;
@@ -287,7 +301,7 @@ function lotToCalc(lid) {
   if (!l) return;
   const search = DB.searches.find(x => x.q === l.suchwort) || {};
   CALC = Object.assign(blankCalc(), {
-    title: String(l.titel || ""), url: AURENA_LOT + lid, img: httpsUrl(l.bild) ? l.bild : "",
+    title: String(l.titel || ""), url: aurenaLink(lid, l.titel), img: httpsUrl(l.bild) ? l.bild : "",
     bid: inputNum(l.preis), resale: search.resale ? inputNum(search.resale) : "",
   });
   saveCalc();
@@ -397,7 +411,7 @@ function calcToItem(status) {
   if (status === "gekauft" && !(v.bid > 0)) { toast(tr("Bitte den Preis eintragen, zu dem du gekauft hast."), "error"); return; }
   const now = new Date().toISOString();
   const it = normalizeItem({
-    id: newId(), status, title, url: httpsUrl(CALC.url) ? CALC.url.trim() : "", img: CALC.img,
+    id: newId(), status, title, url: httpsUrl(CALC.url) ? fixAurenaUrl(CALC.url.trim(), title) : "", img: CALC.img,
     bid: v.bid, transport: v.transport, repair: v.repair, resale: v.resale, platform: CALC.platform,
     calc: currentCalc(CALC.platform), created: now, updated: now, boughtDate: status === "gekauft" ? todayISO() : "",
   });
@@ -482,7 +496,7 @@ function itemEditor(it) {
     <div class="btns">
       <button type="submit" class="btn primary">💾 ${tr("Speichern")}</button>
       ${it.status !== "verkauft" ? `<button type="button" class="btn" data-act="item-listing" data-id="${esc(it.id)}">📝 ${tr("Inserat erstellen")}</button>` : ""}
-      ${it.url ? `<a class="btn" href="${esc(it.url)}" target="_blank" rel="noopener">Aurena ↗</a>` : ""}
+      ${it.url ? `<a class="btn" href="${esc(fixAurenaUrl(it.url, it.title))}" target="_blank" rel="noopener">Aurena ↗</a>` : ""}
       <button type="button" class="btn" data-act="item-close">${tr("Schließen")}</button>
       <button type="button" class="btn danger" data-act="item-delete" data-id="${esc(it.id)}">${tr("Löschen")}</button>
     </div>
@@ -1116,9 +1130,10 @@ function openFromLink() {
   if (!h.startsWith("#pruefen")) return;
   const q = new URLSearchParams(h.slice(h.indexOf("?") + 1));
   const u = q.get("u") || "";
+  const title = str(q.get("t"), 150);
   CALC = Object.assign(blankCalc(), {
-    title: str(q.get("t"), 150), bid: inputNum(moneyVal(q.get("p"))), resale: inputNum(moneyVal(q.get("r"))),
-    url: u.startsWith(AURENA_LOT) ? u.slice(0, 300) : "", img: httpsUrl(q.get("i")) ? str(q.get("i"), 300) : "",
+    title, bid: inputNum(moneyVal(q.get("p"))), resale: inputNum(moneyVal(q.get("r"))),
+    url: u.startsWith(AURENA_LOT) ? fixAurenaUrl(u.slice(0, 300), title) : "", img: httpsUrl(q.get("i")) ? str(q.get("i"), 300) : "",
   });
   saveCalc();
   ui.page = "pruefen";
