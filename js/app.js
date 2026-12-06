@@ -1,7 +1,7 @@
 /* Vachari – Oberfläche */
 "use strict";
 
-const APP_VERSION = "1.0.1";
+const APP_VERSION = "1.0.2";
 const CALC_KEY = "vachari-rechner";
 const INSTALL_OFF_KEY = "vachari-install-hinweis-aus";
 
@@ -27,6 +27,32 @@ function aurenaLink(lid, title) { return AURENA_LOT + lid + "/" + aurenaSlug(tit
 function fixAurenaUrl(u, title) {
   const m = String(u || "").match(/^https:\/\/www\.aurena\.at\/posten\/(\d+)\/?$/);
   return m ? aurenaLink(m[1], title) : String(u || "");
+}
+
+/** Kurze Suchwörter für willhaben & Co. Lange Aurena-Titel („Zweihandwinkelschleifer Makita GA9020“) finden dort nichts.
+ *  Gleiche Regeln wie suchWorte() im Google-Script. */
+const FILLER_WORDS = ["posten", "konvolut", "stk", "stück", "stueck", "st", "ca", "inkl", "inklusive", "mit", "und", "ohne", "für", "fuer",
+  "gebraucht", "neuwertig", "neu", "ovp", "defekt", "original", "diverse", "div", "verschiedene", "sonstiges", "teilweise",
+  "funktionsfähig", "funktionstüchtig", "zustand", "von", "der", "die", "das", "den", "dem", "im", "in", "an", "auf", "zu", "aus",
+  "u", "a", "bzw", "etc", "set"];
+function searchWords(title) {
+  const raw = String(title || "").replace(/\([^)]*\)|\[[^\]]*\]/g, " ");
+  const parts = raw.replace(/[^0-9A-Za-zÀ-ÖØ-öø-ÿ-]+/g, " ").split(" ")
+    .map(w => w.replace(/^-+|-+$/g, "")).filter(Boolean);
+  const seen = {};
+  const words = [];
+  parts.forEach((w, i) => {
+    if (FILLER_WORDS.includes(w.toLowerCase())) return;
+    if (/^\d+x$/i.test(w)) return;                                  // „2x“
+    if (/^\d+$/.test(w) && (i === 0 || w.length >= 4)) return;      // Stückzahl vorne, lange Typennummer „9029“
+    if (/\d/.test(w) && /[a-z]/i.test(w) && w.length >= 5) return;  // Typennummer „GA9020“, „9558HNR“
+    const short = w.replace(/^(einhand|zweihand|profi|industrie)(?=[a-zäöüß]{5})/i, "");   // „Einhandwinkelschleifer“ → „Winkelschleifer“
+    if (short !== w) w = short.charAt(0).toUpperCase() + short.slice(1);
+    if (seen[w.toLowerCase()]) return;
+    seen[w.toLowerCase()] = true;
+    words.push(w);
+  });
+  return words.slice(0, 3).join(" ") || raw.replace(/\s+/g, " ").trim().slice(0, 60);
 }
 
 let toastTimer = null;
@@ -67,8 +93,10 @@ function fmtAT(n) { return new Intl.NumberFormat("de-AT", { maximumFractionDigit
 // ======================================================================
 function blankCalc() {
   const s = DB.settings;
-  return { title: "", url: "", img: "", bid: "", transport: s.transport ? inputNum(s.transport) : "", repair: "", resale: "", platform: s.platform };
+  // q: eigene Suchwörter für den Preisvergleich ("" = automatisch aus dem Titel)
+  return { title: "", url: "", img: "", bid: "", transport: s.transport ? inputNum(s.transport) : "", repair: "", resale: "", platform: s.platform, q: "" };
 }
+function calcQuery() { return String(CALC.q || "").trim() || searchWords(CALC.title); }
 let CALC = (function () {
   try { const c = JSON.parse(storageGet(CALC_KEY)); if (c && typeof c === "object") return Object.assign(blankCalc(), c); } catch (e) { /* neu */ }
   return blankCalc();
@@ -284,13 +312,14 @@ function lotHTML(l) {
     <div class="lot-body">
       <b class="lot-title">${esc(l.titel)}</b>
       <div class="lot-when">⏱ <b>${esc(restText(left))}</b> · ${esc(fmtEnd(l.ende))}</div>
-      <div class="lot-price">${bids > 0 ? tr("Gebot") : tr("Rufpreis")}: <b>${fmtEUR(l.preis, 0)}</b> · ${bids > 0 ? (bids === 1 ? tr("1 Gebot") : tr("{n} Gebote", { n: bids })) : tr("noch keine Gebote")}</div>
+      <div class="lot-price">${bids > 0 ? tr("Aktuelles Gebot") : tr("Rufpreis")}: <b>${fmtEUR(l.preis, 0)}</b> · ${bids > 0 ? (bids === 1 ? tr("1 Gebot") : tr("{n} Gebote", { n: bids })) : tr("noch keine Gebote")}</div>
       <div class="small">${tr("Gesamtkosten jetzt: {x}", { x: fmtEUR(d.cost) })}</div>
       ${d.maxBid !== null ? `<div class="lot-deal ${d.verdict}">${tr("Gewinn ca. {g} · Höchstgebot {m}", { g: fmtEUR(d.profit, 0), m: fmtEUR(d.maxBid, 0) })}</div>` : ""}
       <div class="lot-tags"><span class="tag">${esc(l.suchwort)}</span>${l.gemeldet ? `<span class="tag mailed">✉ ${tr("gemeldet")}</span>` : ""}</div>
       <div class="lot-btns">
         <button type="button" class="btn" data-act="lot-check" data-lid="${lid}">🧮 ${tr("Prüfen")}</button>
         <a class="btn" href="${esc(aurenaLink(lid, l.titel))}" target="_blank" rel="noopener">Aurena ↗</a>
+        <a class="btn wide" href="${esc(PLATFORMS.willhaben.search(searchWords(l.titel)))}" target="_blank" rel="noopener">🔎 ${tr("Ähnliche auf willhaben")}</a>
       </div>
     </div>
   </li>`;
@@ -331,14 +360,16 @@ function renderPruefen() {
         ${moneyInput("bid", tr("Gebot bei Aurena"), CALC.bid)}
         ${moneyInput("resale", tr("Verkaufspreis (geschätzt)"), CALC.resale)}
       </div>
-      <p class="small">${tr("Was zahlen Leute dafür? Hier nachsehen:")}</p>
+      <label class="field"><span>${tr("Ähnliche Angebote ansehen – Suchwörter:")}</span>
+        <input name="q" maxlength="100" enterkeyhint="done" autocomplete="off" value="${esc(calcQuery())}" placeholder="${esc(tr("z. B. Winkelschleifer Makita"))}"></label>
       <div class="price-check">${PLATFORM_KEYS.map(p =>
-        `<button type="button" class="btn" data-act="price-check" data-p="${p}">🔎 ${PLATFORMS[p].name}${p === "ebay" ? " " + tr("(verkauft)") : ""}</button>`).join("")}</div>
+        `<a class="btn" data-act="price-link" data-p="${p}" href="${esc(PLATFORMS[p].search(calcQuery()))}" target="_blank" rel="noopener">🔎 ${PLATFORMS[p].name}${p === "ebay" ? " " + tr("(verkauft)") : ""}</a>`).join("")}</div>
+      <p class="small">${tr("Was zahlen Leute dafür? Den üblichen Preis oben bei „Verkaufspreis“ eintragen. Findet willhaben nichts: Suchwörter kürzen.")}</p>
       <div class="row2">
         ${moneyInput("transport", tr("Transport / Abholung"), CALC.transport)}
         ${moneyInput("repair", tr("Reparatur / Sonstiges"), CALC.repair)}
       </div>
-      <div class="field"><span>${tr("Verkaufen auf")}</span>${platformSeg("calc-platform", CALC.platform)}</div>
+      <div class="field"><span>${tr("Verkaufen auf (für Gebühr und Inserat-Text)")}</span>${platformSeg("calc-platform", CALC.platform)}</div>
       <label class="field"><span>${tr("Aurena-Link (optional)")}</span>
         <input name="url" type="url" inputmode="url" maxlength="300" value="${esc(CALC.url)}" placeholder="https://www.aurena.at/posten/…"></label>
       <p class="small">${feeLine(c)} <button type="button" class="linkish" data-act="nav" data-page="einst">${tr("ändern")}</button></p>
@@ -398,6 +429,12 @@ function readCalcForm() {
   const f = $("#calcForm");
   if (!f) return;
   ["title", "url", "bid", "resale", "transport", "repair"].forEach(n => { CALC[n] = f.elements[n].value; });
+  // Suchwörter: selbst getippte bleiben, sonst wandern sie automatisch mit dem Titel mit
+  const qf = f.elements.q;
+  if (qf) {
+    if (document.activeElement === qf) CALC.q = qf.value.trim() === searchWords(CALC.title) ? "" : qf.value;
+    else if (!String(CALC.q || "").trim()) qf.value = searchWords(CALC.title);
+  }
   saveCalc();
   const c = currentCalc(CALC.platform);
   $("#calcResult").innerHTML = calcResultHTML(calcDeal(calcInput(), c), c, CALC.platform);
@@ -425,11 +462,12 @@ function calcToItem(status) {
   go("ware");
 }
 
-function priceCheck(p) {
-  const f = $("#calcForm") || $("#itemForm");
-  const q = f ? f.elements.title.value.trim() : "";
-  if (!q) { toast(tr("Bitte zuerst eintragen, was es ist."), "error"); return; }
-  window.open(PLATFORMS[p].search(q), "_blank", "noopener");
+/** Such-Link (willhaben, Vinted, eBay) kurz vor dem Öffnen auf die aktuellen Suchwörter setzen */
+function priceLink(el, ev) {
+  readCalcForm();
+  const q = calcQuery();
+  if (!q || !PLATFORMS[el.dataset.p]) { ev.preventDefault(); toast(tr("Bitte zuerst eintragen, was es ist."), "error"); return; }
+  el.href = PLATFORMS[el.dataset.p].search(q);
 }
 
 // ======================================================================
@@ -1005,8 +1043,8 @@ document.addEventListener("click", ev => {
       scheduleWatchSave(400);
       render();
     }
-  } else if (act === "price-check") {
-    priceCheck(el.dataset.p);
+  } else if (act === "price-link") {
+    priceLink(el, ev);
   } else if (act === "calc-platform") {
     readCalcForm();
     CALC.platform = el.dataset.p;
