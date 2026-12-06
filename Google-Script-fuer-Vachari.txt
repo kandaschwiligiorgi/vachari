@@ -1,0 +1,486 @@
+/** @OnlyCurrentDoc */
+// ↑ Diese Zeile sorgt dafür, dass das Script nur auf DIESE eine Tabelle zugreifen darf.
+
+/* Vachari-Wächter – beobachtet Aurena für dich
+ *
+ * Dieses Script kommt in eine Google-Tabelle (Erweiterungen → Apps Script).
+ * Alle 10 Minuten sucht es auf aurena.at nach deinen Suchwörtern (die trägst du in der Vachari-App ein).
+ * Endet ein passender Posten bald, bekommst du eine E-Mail an deine Gmail-Adresse.
+ * Alle gefundenen Posten stehen im Blatt „Angebote“ dieser Tabelle – und in der Vachari-App.
+ *
+ * Vachari bietet NIE selbst. Ob du kaufst, entscheidest du – geboten wird nur auf aurena.at.
+ *
+ * Hier musst du nichts ändern. Alles kopieren, einfügen, speichern, einmal „einrichten“ ausführen
+ * und als Web-App bereitstellen (siehe Anleitung.md, Schritt 2).
+ *
+ * Hinweis: Aurena hat keine offizielle Schnittstelle für fremde Apps. Das Script liest dieselben Daten,
+ * die auch die Aurena-Webseite lädt – höchstens alle 10 Minuten. Ändert Aurena seine Seite, kann das
+ * Beobachten aufhören zu funktionieren. Dann bekommst du eine E-Mail (höchstens eine pro Tag).
+ *
+ * Sicherheit: Die erste Vachari-App, die sich verbindet, legt ein zufälliges Passwort fest.
+ * Danach wird nur noch angenommen, wer dieses Passwort kennt.
+ * Neues Passwort nötig? Projekteinstellungen → Skripteigenschaften → „SCHLUESSEL“ löschen.
+ */
+
+const VERSION = "1.0.0";
+const BLATT = "Angebote";
+const SPALTEN = ["Posten-Nr", "Titel", "Aktuell €", "Gebote", "Endet", "Suchwort", "Link", "Bild", "Gemeldet", "Ende-ms"];
+const AURENA_SUCHE = "https://webplatform-facade.cluster.prod.aurena.services/api/v1/package/2485524364";
+const AURENA_POSTEN = "https://www.aurena.at/posten/";
+const ZEITZONE = "Europe/Vienna";
+const TAKT_MINUTEN = 10;      // so oft wird nachgesehen (erlaubt: 5, 10, 15, 30)
+const MAX_SUCHWOERTER = 25;
+const MAX_SEITEN = 3;         // je Suchwort höchstens 3 × 96 Posten
+const MAX_IN_MAIL = 30;
+
+// ======================================================================
+// Einmal von Hand ausführen (oben „einrichten“ wählen → ▶ Ausführen):
+// fragt die Berechtigungen ab, schaltet die Automatik ein und schickt eine Test-E-Mail.
+// ======================================================================
+function einrichten() {
+  sicherTakt(leseEinstellungen().active);
+  testMail();
+  Logger.log("Fertig. Schau in dein Gmail-Postfach – dort ist jetzt eine Test-E-Mail von Vachari.");
+}
+
+/** Läuft automatisch alle 10 Minuten */
+function pruefen() {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(20000)) return;
+  try { pruefenIntern(); } finally { lock.releaseLock(); }
+}
+
+function doGet() {
+  return ContentService.createTextOutput("Vachari-Wächter ist bereit. Diese Adresse in Vachari eintragen.");
+}
+
+function doPost(e) {
+  let req;
+  try { req = JSON.parse(e.postData.contents); } catch (err) { return antwort({ ok: false, error: "format" }); }
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(28000)) return antwort({ ok: false, error: "busy" });
+  try {
+    const props = PropertiesService.getScriptProperties();
+    let schluessel = props.getProperty("SCHLUESSEL");
+    if (!schluessel) {
+      if (typeof req.key !== "string" || req.key.length < 20) return antwort({ ok: false, error: "auth" });
+      props.setProperty("SCHLUESSEL", req.key);
+      schluessel = req.key;
+    }
+    if (req.key !== schluessel) return antwort({ ok: false, error: "auth" });
+
+    if (req.action === "save") {
+      const cfg = sauberEinstellungen(req.settings);
+      // Ein Test am PC (localhost) soll die Handy-Adresse für die E-Mail-Links nicht überschreiben
+      if (!oeffentlicheAdresse(cfg.appUrl)) {
+        const alt = leseEinstellungen().appUrl;
+        if (oeffentlicheAdresse(alt)) cfg.appUrl = alt;
+      }
+      props.setProperty("EINSTELLUNGEN", JSON.stringify(cfg));
+      sicherTakt(cfg.active);
+    } else if (req.action === "run") {
+      // höchstens einmal pro Minute – Aurena nicht unnötig belasten
+      if (Date.now() - Number(props.getProperty("LETZTER_LAUF") || 0) > 60000) pruefenIntern();
+    } else if (req.action === "test-mail") {
+      testMail();
+      return antwort(status({ mail: true }));
+    }
+    return antwort(status());
+  } catch (err) {
+    return antwort({ ok: false, error: "script", message: String((err && err.message) || err).slice(0, 300) });
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/** https-Adresse im Internet (nicht der eigene PC) */
+function oeffentlicheAdresse(u) {
+  return /^https:\/\/[^\/\s]+/.test(u || "") && !/^https:\/\/(localhost|127\.|\[::1\]|[^\/]*\.local(?:[:\/]|$))/i.test(u);
+}
+
+function antwort(obj) {
+  return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON);
+}
+
+function status(extra) {
+  const props = PropertiesService.getScriptProperties();
+  const grenze = Date.now() - 10 * 60000;
+  const out = {
+    ok: true, version: VERSION, time: Date.now(),
+    settings: leseEinstellungen(),
+    lastRun: Number(props.getProperty("LETZTER_LAUF") || 0),
+    lastError: props.getProperty("LETZTER_FEHLER") || "",
+    takt: hatTakt(),
+    lots: leseAngebote().filter(l => l.ende > grenze).slice(0, 300),
+  };
+  const zusatz = extra || {};
+  Object.keys(zusatz).forEach(k => { out[k] = zusatz[k]; });
+  return out;
+}
+
+// ======================================================================
+// Einstellungen (kommen aus der Vachari-App)
+// ======================================================================
+function leseEinstellungen() {
+  let roh = null;
+  try { roh = JSON.parse(PropertiesService.getScriptProperties().getProperty("EINSTELLUNGEN") || "null"); } catch (e) { roh = null; }
+  return sauberEinstellungen(roh);
+}
+
+function sauberEinstellungen(x) {
+  x = x || {};
+  const z = (v, min, max, std) => {
+    if (v === null || v === undefined || v === "") return std;
+    const n = Number(v);
+    return isFinite(n) ? Math.min(max, Math.max(min, n)) : std;
+  };
+  const optional = v => { const n = Number(v); return isFinite(n) && n > 0 ? Math.round(n * 100) / 100 : null; };
+  const gesehen = {};
+  const searches = (Array.isArray(x.searches) ? x.searches : [])
+    .map(s => ({ q: text(s && s.q, 60).replace(/\s+/g, " ").trim(), maxBid: optional(s && s.maxBid), resale: optional(s && s.resale) }))
+    .filter(s => {
+      const k = s.q.toLowerCase();
+      if (!s.q || gesehen[k]) return false;
+      gesehen[k] = true;
+      return true;
+    })
+    .slice(0, MAX_SUCHWOERTER);
+  const appUrl = String(x.appUrl || "");
+  return {
+    searches,
+    notifyMin: z(x.notifyMin, 10, 24 * 60, 30),
+    active: x.active !== false,
+    feePct: z(x.feePct, 0, 100, 18),
+    vatPct: z(x.vatPct, 0, 100, 20),
+    vatOn: x.vatOn !== false,
+    sellFeePct: z(x.sellFeePct, 0, 100, 0),
+    transport: z(x.transport, 0, 100000, 0),
+    minProfit: z(x.minProfit, 0, 1000000, 50),
+    minRoi: z(x.minRoi, 0, 1000, 30),
+    appUrl: /^https?:\/\/[^\s"'<>]+$/.test(appUrl) ? appUrl.slice(0, 200) : "",
+  };
+}
+
+/** Automatik (alle 10 Minuten „pruefen“) ein- oder ausschalten */
+function sicherTakt(aktiv) {
+  const da = ScriptApp.getProjectTriggers().filter(t => t.getHandlerFunction() === "pruefen");
+  if (aktiv) {
+    if (!da.length) ScriptApp.newTrigger("pruefen").timeBased().everyMinutes(TAKT_MINUTEN).create();
+    da.slice(1).forEach(t => ScriptApp.deleteTrigger(t));
+  } else {
+    da.forEach(t => ScriptApp.deleteTrigger(t));
+  }
+}
+function hatTakt() {
+  try { return ScriptApp.getProjectTriggers().some(t => t.getHandlerFunction() === "pruefen"); } catch (e) { return false; }
+}
+
+// ======================================================================
+// Auf Aurena nachsehen
+// ======================================================================
+function pruefenIntern() {
+  const props = PropertiesService.getScriptProperties();
+  const cfg = leseEinstellungen();
+  const jetzt = Date.now();
+  props.setProperty("LETZTER_LAUF", String(jetzt));
+  if (!cfg.searches.length) {
+    props.setProperty("LETZTER_FEHLER", "");
+    schreibeAngebote([]);
+    return;
+  }
+
+  const alt = {};
+  leseAngebote().forEach(l => { alt[l.lid] = l; });
+  const neu = {};
+  const fehlgeschlagen = {};
+  let anzahlFehler = 0;
+  let fehlerText = "";
+
+  cfg.searches.forEach((s, i) => {
+    if (i > 0) Utilities.sleep(700);
+    let posten;
+    try { posten = aurenaSuche(s.q); }
+    catch (err) {
+      fehlgeschlagen[s.q.toLowerCase()] = true;
+      anzahlFehler++;
+      fehlerText = String((err && err.message) || err).slice(0, 200);
+      return;
+    }
+    posten.forEach(roh => {
+      const l = wandle(roh);
+      if (!l || l.ende <= jetzt || neu[l.lid]) return;     // vorbei oder schon über ein anderes Suchwort gefunden
+      if (s.maxBid && l.preis > s.maxBid) return;           // schon teurer als dein Höchstgebot
+      l.suchwort = s.q;
+      l.gemeldet = alt[l.lid] ? alt[l.lid].gemeldet : "";
+      neu[l.lid] = l;
+    });
+  });
+
+  // Hat Aurena bei einem Suchwort nicht geantwortet: dessen alte Treffer behalten (sonst käme die E-Mail doppelt)
+  Object.keys(alt).forEach(lid => {
+    const l = alt[lid];
+    if (!neu[lid] && l.ende > jetzt && fehlgeschlagen[String(l.suchwort).toLowerCase()]) neu[lid] = l;
+  });
+
+  const liste = Object.keys(neu).map(k => neu[k]).sort((a, b) => a.ende - b.ende);
+
+  // Melden: endet innerhalb des eingestellten Zeitfensters und wurde noch nicht gemeldet
+  let mailFehler = "";
+  const melden = liste.filter(l => !l.gemeldet && l.ende - jetzt <= cfg.notifyMin * 60000);
+  if (melden.length && cfg.active) {
+    try {
+      sendeMeldung(melden, cfg);
+      const wann = zeitText(jetzt);
+      melden.forEach(l => { l.gemeldet = wann; });
+    } catch (err) {
+      mailFehler = "E-Mail: " + String((err && err.message) || err).slice(0, 150);
+    }
+  }
+  schreibeAngebote(liste);
+
+  // Antwortet Aurena eine Stunde lang gar nicht, gibt es eine Warn-E-Mail
+  if (anzahlFehler && anzahlFehler === cfg.searches.length) {
+    const n = Number(props.getProperty("FEHLER_IN_FOLGE") || 0) + 1;
+    props.setProperty("FEHLER_IN_FOLGE", String(n));
+    if (n >= 6) fehlerMail(fehlerText);
+  } else {
+    props.setProperty("FEHLER_IN_FOLGE", "0");
+  }
+  props.setProperty("LETZTER_FEHLER", anzahlFehler ? "Aurena: " + fehlerText : mailFehler);
+}
+
+function aurenaSuche(suchwort) {
+  let alle = [];
+  let offset = 0;
+  for (let seite = 0; seite < MAX_SEITEN; seite++) {
+    const res = UrlFetchApp.fetch(AURENA_SUCHE, {
+      method: "post",
+      contentType: "application/json",
+      headers: { "Aurena-Auction-Room": "www.aurena.at", "Accept": "application/json" },
+      payload: JSON.stringify({
+        offset: offset, limit: 96, query: suchwort, languageCode: "de_DE",
+        filter: { auctions: [], bidCount: null, brands: [], categories: [], provinces: [] },
+      }),
+      muteHttpExceptions: true,
+    });
+    const code = res.getResponseCode();
+    if (code !== 200) throw new Error("Aurena antwortet mit Fehler " + code);
+    let d;
+    try { d = JSON.parse(res.getContentText()); } catch (e) { throw new Error("Aurena-Antwort ist kein JSON"); }
+    if (!d || !Array.isArray(d.items)) throw new Error("Aurena-Antwort hat ein unbekanntes Format");
+    alle = alle.concat(d.items);
+    offset += d.items.length;
+    if (d.items.length < 96 || offset >= Number(d.elementCount || 0)) break;
+    Utilities.sleep(500);
+  }
+  return alle;
+}
+
+/** Aurena-Posten → einfacher Eintrag */
+function wandle(it) {
+  if (!it || typeof it !== "object") return null;
+  const lid = Math.round(Number(it.lid));
+  const ende = Number(it.et);
+  if (!(lid > 0) || !isFinite(ende) || ende <= 0) return null;
+  const ti = (it.ld && it.ld.ti) || {};
+  const titel = text(ti.de_DE || ti[Object.keys(ti)[0]] || ("Posten " + lid), 150).replace(/\s+/g, " ").trim();
+  const gebote = Math.max(0, Math.round(Number(it.bc) || 0));
+  const ruf = Number(it.sp) || 0;
+  const hoechst = betrag(it.hb);
+  const preis = gebote > 0 && hoechst > 0 ? hoechst : ruf;
+  const bild = Array.isArray(it.im) ? bildAdresse(it.im[0]) : "";
+  return { lid: lid, titel: titel, preis: rund(preis), gebote: gebote, ende: ende, bild: bild, url: AURENA_POSTEN + lid, suchwort: "", gemeldet: "" };
+}
+
+/** Aurena liefert Bilder als …amazonaws.com/….jpg – öffentlich sichtbar ist aber die kleine Fassung …aurena.services/…_m.jpg */
+function bildAdresse(u) {
+  if (typeof u !== "string" || !/^https:\/\/[^\s"'<>]+$/.test(u)) return "";
+  const m = u.match(/^https:\/\/aurena\.s3(?:\.[a-z0-9-]+)?\.amazonaws\.com\/(.+)\.(jpe?g|png|webp)$/i);
+  if (m) u = "https://documents.bucket.prod.aurena.services/" + m[1] + "_m." + m[2];
+  return u.length <= 300 ? u : "";
+}
+
+/** Gebot kann eine Zahl, ein Text oder ein Objekt sein – die Zahl darin finden */
+function betrag(v) {
+  if (typeof v === "number") return isFinite(v) ? v : 0;
+  if (typeof v === "string") { const n = Number(v.replace(",", ".")); return isFinite(n) ? n : 0; }
+  if (v && typeof v === "object") {
+    const felder = ["amount", "a", "value", "v", "price", "p", "bid", "b"];
+    for (let i = 0; i < felder.length; i++) { const n = betrag(v[felder[i]]); if (n > 0) return n; }
+  }
+  return 0;
+}
+
+// ======================================================================
+// Blatt „Angebote“
+// ======================================================================
+function holeBlatt() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  let b = ss.getSheetByName(BLATT);
+  if (!b) {
+    b = ss.insertSheet(BLATT);
+    ["B", "E", "F", "G", "H", "I"].forEach(s => b.getRange(s + ":" + s).setNumberFormat("@"));
+    b.getRange(1, 1, 1, SPALTEN.length).setValues([SPALTEN]).setFontWeight("bold");
+    b.setFrozenRows(1);
+  }
+  return b;
+}
+
+function leseAngebote() {
+  const b = holeBlatt();
+  const n = b.getLastRow() - 1;
+  if (n < 1) return [];
+  return b.getRange(2, 1, n, SPALTEN.length).getValues()
+    .filter(r => r[0] !== "" && zahl(r[0]) > 0)
+    .map(r => ({
+      lid: zahl(r[0]), titel: String(r[1]).trim(), preis: zahl(r[2]), gebote: zahl(r[3]),
+      suchwort: String(r[5]).trim(), url: AURENA_POSTEN + zahl(r[0]), bild: String(r[7]).trim(),
+      gemeldet: String(r[8]).trim(), ende: zahl(r[9]),
+    }));
+}
+
+function schreibeAngebote(liste) {
+  const b = holeBlatt();
+  const vorher = b.getLastRow() - 1;
+  if (vorher > 0) b.getRange(2, 1, vorher, SPALTEN.length).clearContent();
+  if (!liste.length) return;
+  const zeilen = liste.map(l => [l.lid, zelle(l.titel), l.preis, l.gebote, zeitText(l.ende), zelle(l.suchwort),
+                                 l.url, zelle(l.bild), zelle(l.gemeldet), l.ende]);
+  b.getRange(2, 1, zeilen.length, SPALTEN.length).setValues(zeilen);
+}
+
+/** Text so speichern, dass Google ihn nie als Formel liest (z. B. Titel, der mit „=“ beginnt) */
+function zelle(s) { s = String(s || ""); return /^[=+\-@]/.test(s) ? " " + s : s; }
+
+// ======================================================================
+// E-Mails
+// ======================================================================
+function empfaenger() { return Session.getEffectiveUser().getEmail(); }
+
+/** Rechnung wie in der App: Gebot + Auktionsgebühr + MwSt. + Transport; Verkauf minus Plattformgebühr */
+function rechne(gebot, verkauf, cfg) {
+  const k = (1 + cfg.feePct / 100) * (cfg.vatOn ? 1 + cfg.vatPct / 100 : 1);
+  const kosten = gebot * k + cfg.transport;
+  if (!(verkauf > 0)) return { kosten: kosten };
+  const netto = verkauf * (1 - cfg.sellFeePct / 100);
+  const gewinn = netto - kosten;
+  const nachGewinn = (netto - cfg.transport - cfg.minProfit) / k;
+  const nachRendite = (netto / (1 + cfg.minRoi / 100) - cfg.transport) / k;
+  return { kosten: kosten, gewinn: gewinn, maxGebot: Math.max(0, Math.floor(Math.min(nachGewinn, nachRendite))) };
+}
+
+function sendeMeldung(lots, cfg) {
+  const jetzt = Date.now();
+  const zeigen = lots.slice(0, MAX_IN_MAIL);
+  const betreff = lots.length === 1
+    ? "Vachari: „" + kurz(lots[0].titel, 50) + "“ endet " + restText(lots[0].ende - jetzt)
+    : "Vachari: " + lots.length + " Angebote enden bald";
+  const kostenInfo = "inkl. " + zahlText(cfg.feePct, 0) + " % Auktionsgebühr" + (cfg.vatOn ? " + " + zahlText(cfg.vatPct, 0) + " % MwSt." : "")
+    + (cfg.transport > 0 ? " + " + euro(cfg.transport) + " Transport" : "");
+  const html = [
+    '<div style="font-family:Arial,Helvetica,sans-serif;max-width:620px;color:#1c1917">',
+    '<h2 style="color:#b45309;margin:0 0 4px">Vachari</h2>',
+    '<p style="margin:0 0 12px;color:#57534e">Diese Aurena-Angebote enden bald. Du entscheidest – geboten wird nur auf aurena.at.</p>',
+  ];
+  const txt = ["Vachari – diese Aurena-Angebote enden bald:", ""];
+
+  zeigen.forEach(l => {
+    const s = cfg.searches.filter(x => x.q === l.suchwort)[0] || {};
+    const r = rechne(l.preis, s.resale, cfg);
+    const preisZeile = l.gebote > 0
+      ? "Gebot jetzt: <b>" + euro(l.preis) + "</b> · " + l.gebote + (l.gebote === 1 ? " Gebot" : " Gebote")
+      : "Rufpreis: <b>" + euro(l.preis) + "</b> · noch keine Gebote";
+    let deal = "";
+    let dealTxt = "";
+    if (r.gewinn !== undefined) {
+      const farbe = r.gewinn >= cfg.minProfit ? "#15803d" : r.gewinn > 0 ? "#a16207" : "#b91c1c";
+      deal = '<br><span style="color:' + farbe + '">Bei Verkauf um ' + euro(s.resale) + ": Gewinn ca. <b>" + euro(r.gewinn) + "</b></span>"
+        + " · Höchstgebot: <b>" + euro(r.maxGebot) + "</b>";
+      dealTxt = "Bei Verkauf um " + euro(s.resale) + ": Gewinn ca. " + euro(r.gewinn) + " · Höchstgebot: " + euro(r.maxGebot);
+    }
+    const appLink = cfg.appUrl
+      ? cfg.appUrl.replace(/#.*$/, "") + "#pruefen?t=" + encodeURIComponent(l.titel) + "&p=" + l.preis
+        + "&u=" + encodeURIComponent(l.url) + (s.resale ? "&r=" + s.resale : "") + (l.bild ? "&i=" + encodeURIComponent(l.bild) : "")
+      : "";
+    html.push(
+      '<table width="100%" cellpadding="0" cellspacing="0" style="border-top:1px solid #e7e5e4;padding:12px 0"><tr>',
+      '<td width="100" valign="top">' + (l.bild ? '<img src="' + escHtml(l.bild) + '" width="90" style="border-radius:8px;display:block" alt="">' : "") + "</td>",
+      '<td valign="top" style="font-size:14px;line-height:1.5">',
+      "<b>" + escHtml(l.titel) + "</b><br>",
+      '<span style="color:#b45309">⏱ Endet ' + escHtml(zeitText(l.ende)) + " (" + escHtml(restText(l.ende - jetzt)) + ")</span><br>",
+      preisZeile + "<br>",
+      "Gesamtkosten jetzt: <b>" + euro(r.kosten) + "</b>" + deal + "<br>",
+      '<span style="color:#78716c;font-size:12px">Suchwort: ' + escHtml(l.suchwort) + "</span><br>",
+      '<a href="' + escHtml(l.url) + '" style="color:#b45309;font-weight:bold">Bei Aurena ansehen</a>',
+      appLink ? ' &nbsp;·&nbsp; <a href="' + escHtml(appLink) + '" style="color:#b45309;font-weight:bold">In Vachari prüfen</a>' : "",
+      "</td></tr></table>"
+    );
+    txt.push(l.titel, "Endet " + zeitText(l.ende) + " (" + restText(l.ende - jetzt) + ")",
+      (l.gebote > 0 ? "Gebot jetzt: " : "Rufpreis: ") + euro(l.preis) + " · Gesamtkosten jetzt: " + euro(r.kosten),
+      dealTxt, l.url, "");
+  });
+  if (lots.length > zeigen.length) {
+    html.push('<p style="color:#57534e">… und ' + (lots.length - zeigen.length) + " weitere – alle stehen in der Vachari-App.</p>");
+    txt.push("… und " + (lots.length - zeigen.length) + " weitere – alle stehen in der Vachari-App.");
+  }
+  html.push('<p style="color:#78716c;font-size:12px;border-top:1px solid #e7e5e4;padding-top:10px">Gesamtkosten ' + escHtml(kostenInfo)
+    + ". Der genaue Betrag steht vor dem Bieten auf aurena.at. Gebote in den letzten 60 Sekunden verlängern die Auktion.</p></div>");
+  txt.push("Gesamtkosten " + kostenInfo + ".");
+
+  MailApp.sendEmail({ to: empfaenger(), subject: betreff, body: txt.join("\n"), htmlBody: html.join(""), name: "Vachari" });
+}
+
+function testMail() {
+  const cfg = leseEinstellungen();
+  const props = PropertiesService.getScriptProperties();
+  const lauf = Number(props.getProperty("LETZTER_LAUF") || 0);
+  const zeilen = [
+    "Der Vachari-Wächter funktioniert. So sehen die Meldungen aus, wenn ein passendes Aurena-Angebot bald endet.",
+    "",
+    "Suchwörter: " + (cfg.searches.length ? cfg.searches.map(s => s.q).join(", ") : "noch keine – in der Vachari-App unter ⚙ eintragen"),
+    "Meldung: " + cfg.notifyMin + " Minuten vor Auktionsende",
+    "Automatik: " + (cfg.active ? (hatTakt() ? "eingeschaltet (alle " + TAKT_MINUTEN + " Minuten)" : "wird beim nächsten Speichern in der App eingeschaltet") : "ausgeschaltet"),
+    "Zuletzt nachgesehen: " + (lauf ? zeitText(lauf) : "noch nie"),
+  ];
+  MailApp.sendEmail({
+    to: empfaenger(), subject: "Vachari-Test: Der Wächter funktioniert", name: "Vachari", body: zeilen.join("\n"),
+    htmlBody: '<div style="font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:1.5"><h2 style="color:#b45309;margin:0 0 8px">Vachari</h2>'
+      + zeilen.map(escHtml).join("<br>") + "</div>",
+  });
+}
+
+function fehlerMail(fehler) {
+  const props = PropertiesService.getScriptProperties();
+  const zuletzt = Number(props.getProperty("FEHLERMAIL_AM") || 0);
+  if (Date.now() - zuletzt < 24 * 3600000) return;
+  props.setProperty("FEHLERMAIL_AM", String(Date.now()));
+  const text = "Vachari kann Aurena seit über einer Stunde nicht lesen.\n\nFehler: " + fehler
+    + "\n\nVielleicht hat Aurena seine Seite geändert. Bis das behoben ist, schau bitte selbst auf aurena.at nach."
+    + "\nDiese Warnung kommt höchstens einmal am Tag.";
+  try { MailApp.sendEmail({ to: empfaenger(), subject: "Vachari: Aurena antwortet nicht", name: "Vachari", body: text }); } catch (e) { /* Tageslimit erreicht */ }
+}
+
+// ======================================================================
+// Kleine Helfer
+// ======================================================================
+function zahl(v) { const n = Number(v); return isFinite(n) ? n : 0; }
+function rund(n) { return Math.round((Number(n) || 0) * 100) / 100; }
+function text(v, max) { return String(v === null || v === undefined ? "" : v).slice(0, max || 500); }
+function kurz(s, max) { s = String(s || ""); return s.length > max ? s.slice(0, max - 1) + "…" : s; }
+function escHtml(s) {
+  return String(s === null || s === undefined ? "" : s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+function zahlText(n, stellen) {
+  const teile = (Math.round(Math.abs(n) * Math.pow(10, stellen)) / Math.pow(10, stellen)).toFixed(stellen).split(".");
+  teile[0] = teile[0].replace(/\B(?=(\d{3})+(?!\d))/g, ".");
+  return (n < 0 ? "−" : "") + teile.join(",");
+}
+function euro(n) { return zahlText(Number(n) || 0, 2) + " €"; }
+function zeitText(ms) { return Utilities.formatDate(new Date(ms), ZEITZONE, "dd.MM.yyyy HH:mm"); }
+function restText(ms) {
+  const min = Math.max(0, Math.round(ms / 60000));
+  if (min < 60) return "in " + min + " Min.";
+  const std = Math.floor(min / 60);
+  if (std < 48) return "in " + std + " Std. " + (min % 60) + " Min.";
+  return "in " + Math.floor(std / 24) + " Tagen";
+}
